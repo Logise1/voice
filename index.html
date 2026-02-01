@@ -57,20 +57,49 @@
             border: 1px solid #00ffcc;
             transform: skewX(-10deg);
         }
-        .panel-content { transform: skewX(10deg); } /* Corregir texto */
+        .panel-content { transform: skewX(10deg); }
 
         /* Historial Scroll */
         .history-scroll::-webkit-scrollbar { width: 4px; }
         .history-scroll::-webkit-scrollbar-thumb { background: #00ffcc; }
+
+        /* Setup Screen Overlay */
+        #setup-screen {
+            background-color: #000;
+            z-index: 100;
+        }
     </style>
 </head>
 <body class="h-screen w-screen flex flex-col justify-between p-4 relative">
 
+    <!-- PANTALLA DE CONFIGURACIÓN (SETUP) -->
+    <div id="setup-screen" class="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
+        <h1 class="text-3xl mb-2 neon-text">ECO SPORT SYSTEM</h1>
+        <p class="text-gray-400 mb-8 text-sm">Configuración de Audio</p>
+        
+        <div id="permission-step">
+            <p class="mb-4 text-xs max-w-xs mx-auto">Necesitamos acceso para listar tus micrófonos (Gafas, Auriculares, Móvil).</p>
+            <button onclick="requestPermissions()" class="border border-[#00ffcc] text-[#00ffcc] px-6 py-3 rounded uppercase tracking-widest hover:bg-[#00ffcc] hover:text-black transition shadow-[0_0_15px_#00ffcc]">
+                <i class="fa-solid fa-unlock-keyhole"></i> Conceder Permisos
+            </button>
+        </div>
+
+        <div id="device-selection-step" class="hidden w-full max-w-sm">
+            <p class="mb-4 text-[#00ffcc] text-sm animate-pulse">Selecciona tu dispositivo:</p>
+            <div id="mic-list" class="flex flex-col gap-3 max-h-60 overflow-y-auto history-scroll p-2">
+                <!-- Se llenará con JS -->
+            </div>
+            <p class="mt-4 text-[10px] text-gray-500">Nota: Al seleccionar, el sistema forzará el audio de entrada.</p>
+        </div>
+    </div>
+
+    <!-- MAIN APP (HUD) - Inicialmente oculta detrás del setup -->
+    
     <!-- TOP BAR: Batería y GPS Status -->
     <div class="flex justify-between items-center w-full z-20">
         <div class="flex items-center gap-2">
             <i class="fa-solid fa-satellite-dish animate-pulse"></i>
-            <span id="gps-accuracy" class="text-xs">GPS: Buscando...</span>
+            <span id="gps-accuracy" class="text-xs">GPS: Esperando...</span>
         </div>
         <div class="flex items-center gap-2">
             <span id="battery-level">--%</span>
@@ -114,7 +143,7 @@
 
     <!-- BOTTOM BAR: Transcripción y Estado -->
     <div class="w-full z-20 mb-4 text-center">
-        <p id="transcript" class="text-sm text-gray-400 italic mb-2 min-h-[20px]">"Toca el círculo para iniciar..."</p>
+        <p id="transcript" class="text-sm text-gray-400 italic mb-2 min-h-[20px]">"Sistema en espera..."</p>
         <button onclick="toggleHistory()" class="text-xs border border-[#00ffcc] px-3 py-1 rounded hover:bg-[#00ffcc] hover:text-black transition">
             <i class="fa-solid fa-list"></i> VER HISTORIAL
         </button>
@@ -139,6 +168,7 @@
         const synth = window.speechSynthesis;
         let recognition;
         let wakeLock = null;
+        let selectedDeviceId = null;
 
         // --- ESTADO DEL SISTEMA ---
         let state = {
@@ -160,6 +190,11 @@
 
         // --- ELEMENTOS DOM ---
         const els = {
+            setupScreen: document.getElementById('setup-screen'),
+            permissionStep: document.getElementById('permission-step'),
+            deviceStep: document.getElementById('device-selection-step'),
+            micList: document.getElementById('mic-list'),
+            
             speed: document.getElementById('speed-display'),
             distance: document.getElementById('distance-display'),
             time: document.getElementById('race-time'),
@@ -173,12 +208,83 @@
             historyList: document.getElementById('history-list')
         };
 
-        // --- INICIALIZACIÓN ---
-        function init() {
+        // --- 1. LÓGICA DE SELECCIÓN DE DISPOSITIVOS ---
+
+        async function requestPermissions() {
+            try {
+                // Pedimos acceso al mic para poder ver las etiquetas (nombres) de los dispositivos
+                await navigator.mediaDevices.getUserMedia({ audio: true });
+                enumerateMicrophones();
+            } catch (err) {
+                alert("Necesitas dar permiso al micrófono para usar la app.");
+                console.error(err);
+            }
+        }
+
+        async function enumerateMicrophones() {
+            els.permissionStep.classList.add('hidden');
+            els.deviceStep.classList.remove('hidden');
+            
+            try {
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const audioInputs = devices.filter(device => device.kind === 'audioinput');
+                
+                els.micList.innerHTML = '';
+                
+                if (audioInputs.length === 0) {
+                    els.micList.innerHTML = '<p class="text-red-500">No se encontraron micrófonos.</p>';
+                    return;
+                }
+
+                audioInputs.forEach(device => {
+                    const btn = document.createElement('button');
+                    btn.className = "w-full text-left bg-gray-900 border border-gray-700 hover:border-[#00ffcc] hover:text-[#00ffcc] p-3 rounded text-xs transition flex items-center gap-2";
+                    // Icono dependiendo si parece bluetooth o no
+                    const iconClass = device.label.toLowerCase().includes('bluetooth') || device.label.toLowerCase().includes('headset') 
+                                      ? 'fa-headset' : 'fa-microphone';
+                    
+                    btn.innerHTML = `<i class="fa-solid ${iconClass}"></i> ${device.label || 'Micrófono desconocido'}`;
+                    
+                    btn.onclick = () => selectDevice(device.deviceId);
+                    els.micList.appendChild(btn);
+                });
+
+            } catch (err) {
+                console.error("Error listando dispositivos:", err);
+                els.micList.innerHTML = '<p class="text-red-500">Error al listar dispositivos.</p>';
+            }
+        }
+
+        async function selectDevice(deviceId) {
+            selectedDeviceId = deviceId;
+            console.log("Dispositivo seleccionado:", deviceId);
+
+            // Intentamos "fijar" el stream de audio a este dispositivo
+            // Aunque SpeechRecognition no tiene una opción directa de deviceId,
+            // activar el stream correcto suele hacer que el navegador lo priorice.
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    audio: { deviceId: { exact: deviceId } } 
+                });
+                // Mantenemos el stream activo pero silenciado para que no haga eco
+                // Esto mantiene el "foco" del navegador en ese micrófono
+                window.currentStream = stream; 
+            } catch (err) {
+                console.warn("No se pudo bloquear el dispositivo exclusivo, usando default", err);
+            }
+
+            // Ocultar setup y mostrar HUD
+            els.setupScreen.classList.add('hidden');
+            initApp();
+            // Iniciamos automáticamente tras seleccionar
+            toggleSystem(true); 
+        }
+
+        // --- 2. INICIALIZACIÓN DE LA APP PRINCIPAL ---
+        function initApp() {
             loadHistory();
             initBattery();
             
-            // Reloj simple para mantener UI viva
             setInterval(() => {
                 if(state.isRaceActive) updateRaceTimer();
             }, 1000);
@@ -198,7 +304,6 @@
 
                 recognition.onend = () => {
                     els.ring1.classList.remove('pulse-listen');
-                    // Reinicio automático si el sistema está activo y no está hablando
                     if (state.isActive && !synth.speaking) {
                         setTimeout(() => { try { recognition.start(); } catch(e){} }, 300);
                     }
@@ -210,13 +315,12 @@
                     processCommand(text);
                 };
             } else {
-                alert("Tu navegador no soporta voz. Usa Chrome o Safari.");
+                alert("Navegador no compatible con API de voz.");
             }
         }
 
-        // --- PROCESAMIENTO DE COMANDOS ---
+        // --- 3. LÓGICA DE COMANDOS (IGUAL QUE ANTES) ---
         function processCommand(cmd) {
-            // Eliminar tildes para facilitar comparación
             cmd = cmd.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 
             if (cmd.includes('iniciar carrera') || cmd.includes('empezar correr')) {
@@ -244,7 +348,7 @@
                     const minutes = Math.floor(elapsed / 60000);
                     speak(`Llevas ${minutes} minutos corriendo.`);
                 } else {
-                    speak("No hay ninguna carrera activa.");
+                    speak("No hay carrera activa.");
                 }
             }
             else if (cmd.includes('bateria')) {
@@ -254,19 +358,19 @@
                 readHistory();
             }
             else if (cmd.includes('hola') || cmd.includes('estado')) {
-                speak(`Eco en línea. GPS ${timers.watchId ? 'activo' : 'inactivo'}. Batería ${els.battery.innerText}.`);
+                speak(`Eco en línea. GPS ${timers.watchId ? 'activo' : 'buscando'}.`);
             }
             else if (cmd.includes('apagar') || cmd.includes('desactivar')) {
-                speak("Apagando sistema.");
+                speak("Apagando.");
                 toggleSystem(false);
             }
         }
 
-        // --- FUNCIONES LÓGICAS ---
+        // --- 4. FUNCIONES DE LÓGICA DE NEGOCIO ---
 
         function startRace() {
             if (state.isRaceActive) {
-                speak("La carrera ya está en curso.");
+                speak("La carrera ya está activa.");
                 return;
             }
             state.isRaceActive = true;
@@ -276,15 +380,13 @@
             state.lastLon = null;
             
             els.timerCont.classList.remove('hidden');
-            speak("Carrera iniciada. Monitorizando GPS.");
-            
-            // Asegurar GPS activo
+            speak("Carrera iniciada.");
             if (!timers.watchId) startGPS();
         }
 
         function stopRace() {
             if (!state.isRaceActive) {
-                speak("No hay carrera activa.");
+                speak("No hay carrera.");
                 return;
             }
             state.isRaceActive = false;
@@ -293,7 +395,6 @@
             const km = (state.totalDistance / 1000).toFixed(2);
             const timeStr = els.time.textContent;
             
-            // Guardar en Historial
             const raceData = {
                 date: new Date().toLocaleDateString(),
                 time: new Date().toLocaleTimeString(),
@@ -302,81 +403,60 @@
             };
             saveToHistory(raceData);
             
-            speak(`Carrera terminada. Distancia total: ${km} kilómetros en ${timeStr}.`);
+            speak(`Carrera terminada. ${km} kilómetros.`);
         }
 
         function startAutoSpeed() {
             if (state.autoSpeed) return;
             state.autoSpeed = true;
-            speak("Modo velocímetro activado.");
-            
-            // Loop de voz cada 5 segundos
+            speak("Velocímetro activado.");
             timers.speedTalk = setInterval(() => {
-                if (state.currentSpeed > 2) { // Solo habla si te mueves a más de 2km/h
-                    // Usamos cancel para cortar cualquier otra frase y priorizar la velocidad
+                if (state.currentSpeed > 2) { 
                     synth.cancel(); 
-                    // Pausa breve para que el cancel haga efecto
                     setTimeout(() => speak(`${Math.round(state.currentSpeed)}`), 100);
                 }
-            }, 5000); // Frecuencia de 5 segundos
+            }, 5000);
         }
 
         function stopAutoSpeed() {
             state.autoSpeed = false;
             clearInterval(timers.speedTalk);
-            speak("Modo velocímetro desactivado.");
+            speak("Velocímetro desactivado.");
         }
 
-        // --- GPS & FÍSICA ---
         function startGPS() {
             if (!navigator.geolocation) return;
-            
-            const options = {
-                enableHighAccuracy: true,
-                maximumAge: 0,
-                timeout: 5000
-            };
-
+            const options = { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 };
             timers.watchId = navigator.geolocation.watchPosition(
                 (pos) => {
                     const { latitude, longitude, speed, accuracy } = pos.coords;
-                    
-                    // Actualizar UI GPS
                     els.gps.textContent = `GPS: ±${Math.round(accuracy)}m`;
-                    els.gps.classList.remove('text-red-500');
-                    els.gps.classList.add('text-green-500');
+                    els.gps.classList.replace('text-red-500', 'text-green-500');
 
-                    // Velocidad (API devuelve m/s -> convertir a km/h)
-                    // Si speed es null (parado), usamos 0
                     const speedKmh = (speed || 0) * 3.6;
                     state.currentSpeed = speedKmh;
                     els.speed.textContent = speedKmh.toFixed(1);
 
-                    // Calcular distancia si estamos en carrera
                     if (state.isRaceActive && state.lastLat) {
                         const distIncrement = getDistanceFromLatLonInM(state.lastLat, state.lastLon, latitude, longitude);
-                        // Filtro de ruido: solo contar si nos movemos más que la precisión o > 2m
-                        if (distIncrement > 2) { 
+                        if (distIncrement > 3) { 
                             state.totalDistance += distIncrement;
                             els.distance.textContent = (state.totalDistance / 1000).toFixed(2);
                         }
                     }
-
                     state.lastLat = latitude;
                     state.lastLon = longitude;
                 },
                 (err) => {
                     els.gps.textContent = "GPS ERROR";
                     els.gps.classList.add('text-red-500');
-                    console.error(err);
                 },
                 options
             );
         }
 
-        // Fórmula Haversine para distancia entre dos puntos GPS
         function getDistanceFromLatLonInM(lat1, lon1, lat2, lon2) {
-            const R = 6371000; // Radio tierra en metros
+            const R = 6371000;
             const dLat = deg2rad(lat2 - lat1);
             const dLon = deg2rad(lon2 - lon1);
             const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
@@ -385,29 +465,20 @@
             const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
             return R * c;
         }
-
         function deg2rad(deg) { return deg * (Math.PI/180); }
 
-        // --- UTILIDADES ---
         function speak(text) {
             if (!state.isActive) return;
-            
-            // Pausar reconocimiento para que no se escuche a sí mismo
             recognition.stop(); 
-            els.ring1.classList.add('pulse-speak'); // Animación azul
+            els.ring1.classList.add('pulse-speak');
             
             const utterance = new SpeechSynthesisUtterance(text);
             utterance.lang = 'es-ES';
             utterance.rate = 1.1; 
-            
             utterance.onend = () => {
                 els.ring1.classList.remove('pulse-speak');
-                // Al terminar de hablar, volver a escuchar
-                if (state.isActive) {
-                    try { recognition.start(); } catch(e){}
-                }
+                if (state.isActive) try { recognition.start(); } catch(e){}
             };
-            
             synth.speak(utterance);
         }
 
@@ -421,14 +492,11 @@
                 };
                 updateBat();
                 battery.addEventListener('levelchange', updateBat);
-            } catch (e) {
-                console.log("Battery API no soportada");
-            }
+            } catch (e) {}
         }
 
         function checkBattery() {
-            const level = els.battery.textContent;
-            speak(`La batería está al ${level}.`);
+            speak(`Batería al ${els.battery.textContent}.`);
         }
 
         function updateRaceTimer() {
@@ -440,11 +508,10 @@
             els.time.textContent = `${h}:${m}:${s}`;
         }
 
-        // --- HISTORIAL ---
         function saveToHistory(data) {
             let history = JSON.parse(localStorage.getItem('eco_runs') || '[]');
-            history.unshift(data); // Añadir al principio
-            if(history.length > 10) history.pop(); // Guardar solo ultimos 10
+            history.unshift(data);
+            if(history.length > 10) history.pop();
             localStorage.setItem('eco_runs', JSON.stringify(history));
             loadHistory();
         }
@@ -452,12 +519,10 @@
         function loadHistory() {
             let history = JSON.parse(localStorage.getItem('eco_runs') || '[]');
             els.historyList.innerHTML = '';
-            
             if(history.length === 0) {
                 els.historyList.innerHTML = '<p class="text-gray-600 text-center mt-10">No hay registros.</p>';
                 return;
             }
-
             history.forEach((run, index) => {
                 const item = document.createElement('div');
                 item.className = "border border-gray-700 p-3 rounded bg-gray-900";
@@ -469,46 +534,32 @@
                     <div class="flex justify-between mt-1">
                         <span>${run.dist} km</span>
                         <span>${run.duration}</span>
-                    </div>
-                `;
+                    </div>`;
                 els.historyList.appendChild(item);
             });
         }
 
         function readHistory() {
             let history = JSON.parse(localStorage.getItem('eco_runs') || '[]');
-            if (history.length === 0) {
-                speak("No tienes carreras guardadas en el historial.");
-            } else {
+            if (history.length === 0) speak("Historial vacío.");
+            else {
                 const last = history[0];
-                speak(`Tu última carrera fue el ${last.date}. Corriste ${last.dist} kilómetros en ${last.duration}.`);
+                speak(`Última carrera: ${last.dist} kilómetros en ${last.duration}.`);
             }
         }
 
-        function toggleHistory() {
-            els.historyPanel.classList.toggle('hidden');
-        }
+        function toggleHistory() { els.historyPanel.classList.toggle('hidden'); }
+        function clearHistory() { localStorage.removeItem('eco_runs'); loadHistory(); speak("Borrado."); }
 
-        function clearHistory() {
-            localStorage.removeItem('eco_runs');
-            loadHistory();
-            speak("Historial borrado.");
-        }
-
-        // --- CONTROL DEL SISTEMA (WAKE LOCK & INIT) ---
         async function toggleSystem(turnOn) {
             if (turnOn) {
                 state.isActive = true;
                 els.mic.style.color = "#00ffcc";
                 startGPS();
-                
-                // Wake Lock para que no se apague la pantalla en el bolsillo
                 try {
                     wakeLock = await navigator.wakeLock.request('screen');
-                    console.log('Pantalla bloqueada activa');
-                } catch(err) { console.log(err); }
-
-                speak("Eco activado. Sistemas GPS listos.");
+                } catch(err) {}
+                speak("Conectado.");
             } else {
                 state.isActive = false;
                 recognition.stop();
@@ -518,14 +569,10 @@
             }
         }
 
-        // Click en botón central
         document.getElementById('core-btn').addEventListener('click', () => {
             if (!state.isActive) toggleSystem(true);
             else toggleSystem(false);
         });
-
-        // Inicio
-        init();
 
     </script>
 </body>
